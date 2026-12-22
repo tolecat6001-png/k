@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ninja Vision AR</title>
+<style>
+:root{color-scheme:dark;--bg:#080a14;--panel:#121729;--ink:#eef1ff;--red:#e0293f;--blue:#46c4ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif;padding:env(safe-area-inset-top) 8px 20px}
+h1{font:800 20px Georgia,serif;margin:8px 0;border-bottom:2px solid var(--red)}
+#view{position:relative;border:1px solid var(--blue);box-shadow:0 0 18px #46c4ff44;min-height:200px;background:#000}
+canvas{display:block;width:100%;max-height:62vh;object-fit:contain}
+#banner{position:absolute;left:0;right:0;top:8%;text-align:center;font:800 24px Georgia,serif;text-shadow:0 0 12px var(--red),0 0 4px #000}
+#hud,#msg,#seq{padding:6px 2px}#seq{font-size:17px;color:var(--blue);min-height:34px}#msg{color:#ffb3bc}
+button,select,input[type=text]{font:inherit;color:var(--ink);background:var(--panel);border:1px solid #39426b;border-radius:6px;padding:10px;margin:2px}
+button.on{border-color:var(--red);background:#3a1220}
+#list div{padding:6px 0;border-bottom:1px solid #222a48}
+</style></head><body>
+<h1>Ninja Vision AR</h1>
+<div id="view"><canvas id="c"></canvas><div id="banner"></div></div>
+<div id="hud">Camera off</div><div id="seq"></div><div id="msg" role="status"></div>
+<div><button id="start">Start camera</button><button id="flip">Flip camera</button><button id="clear">Clear signs</button></div>
+<div><select id="gfx"><option value="low">Low graphics</option><option value="med" selected>Medium graphics</option><option value="high">High graphics</option></select>
+<button id="mute">Mute</button> Volume <input id="vol" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+<nav id="tabs"></nav><section id="panel"></section>
+<script>
+const $=id=>document.getElementById(id);
+const SIGNS="Rat Ox Tiger Hare Dragon Snake Horse Ram Monkey Bird Dog Boar".split(" ");
+const say=t=>$("msg").textContent=t;
+/* ---------- storage ---------- */
+const Store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{say("Couldn't save on this device.")}}};
+let samples=Store.get("samples",{}),custom=Store.get("custom",[]),found=Store.get("found",[]);
+/* ---------- jutsu database (edit freely) ---------- */
+const NAMES={
+fire:"Fireball|Phoenix Sage Fire|Dragon Fire|Majestic Destroyer Flame|Great Flame Annihilation|Ash Pile Burning|Flame Bullet|Toad Oil Flame Bullet|Fire Dragon Flame Bullet|Great Dragon Fire",
+water:"Water Dragon|Water Shark Bomb|Water Prison|Water Wall|Water Clone|Hidden Mist|Great Waterfall|Water Bullet|Five Feeding Sharks|Exploding Water Shockwave|Water Trumpet|Rain Tiger at Will",
+lightning:"Chidori|Chidori Stream|Kirin|Lightning Cutter|Chidori Senbon|Chidori Sharp Spear|Lightning Beast Fang|False Darkness|Lightning Clone|Purple Electricity|Lightning Dragon Tornado",
+rasengan:"Rasengan|Big Ball Rasengan|Rasenshuriken|Giant Rasengan|Sage Art Massive Rasengan|Planetary Rasengan|Vanishing Rasengan|Tailed Beast Ball",
+wind:"Great Breakthrough|Vacuum Sphere|Vacuum Wave|Air Bullets|Wind Cutter|Dust Cloud|Pressure Damage|Vacuum Great Sphere",
+earth:"Mud Wall|Headhunter|Earth Dragon Bullet|Swamp of the Underworld|Rock Golem|Earth Spear|Hiding Like a Mole|Stone Pillar Prison|Rock Lodging Destruction",
+wood:"Wood Dragon|Wood Clone|Deep Forest Emergence|Four Pillar House|Wood Golem|Nativity of a World of Trees|Several Thousand Hands",
+black:"Amaterasu|Blaze Release Kagutsuchi|Inferno Style Flame Control|Black Lightning",
+susanoo:"Susanoo|Perfect Susanoo|Yasaka Magatama|Indra's Arrow",
+crow:"Crow Clone|Crow Genjutsu|Tsukuyomi|Izanami|Izanagi|Kotoamatsukami|Demonic Illusion|Temple of Nirvana",
+space:"Kamui|Flying Thunder God|Amenotejikara|Heavenly Transfer|Reverse Summoning|Shinra Tensei|Chibaku Tensei|Bansho Tenin",
+clone:"Shadow Clone|Multiple Shadow Clone|Summoning|Transformation|Body Replacement|Clone Technique|Body Flicker|Impure World Reincarnation|Reaper Death Seal|Shadow Possession|Expansion|Mind Transfer"};
+/* Short forms of series sequences; all other sequences are assigned by this app. */
+const FIXED={"Fireball":"Snake Ram Monkey Boar Horse Tiger","Phoenix Sage Fire":"Rat Tiger Dog Ox Hare Tiger","Summoning":"Boar Dog Bird Monkey Ram","Chidori":"Ox Hare Monkey","Water Dragon":"Ox Monkey Hare Rat","Shadow Clone":"Ram Snake Tiger"};
+const used=new Set(Object.values(FIXED));
+let n=0;
+const DB=Object.entries(NAMES).flatMap(([el,s])=>s.split("|").map(name=>{
+ let seq=FIXED[name];
+ if(!seq){let c=(n++*131)%1728,a;do{a=[c/144|0,(c/12|0)%12,c%12];c=(c+1)%1728;seq=a.map(i=>SIGNS[i]).join(" ")}while(used.has(seq)||a[0]==a[1]||a[1]==a[2]);used.add(seq)}
+ return{name,el,seq:seq.split(" "),dur:el=="susanoo"?7000:4500}}));
+const allJutsu=()=>[...custom,...DB];
+/* ---------- audio (synthesised, no files) ---------- */
+const Sound={ctx:null,mute:false,last:{},
+ init(){try{this.ctx??=new AudioContext();this.ctx.resume()}catch{say("Audio unavailable. Effects still work.")}},
+ play(el){const a=this.ctx,now=performance.now();if(!a||this.mute||now-(this.last[el]||0)<4000)return;this.last[el]=now;
+  const [type,f0,f1,noise]={fire:["sawtooth",90,40,900],water:["sine",200,90,600],lightning:["square",1800,900,5000],rasengan:["triangle",120,700,1500],crow:["sawtooth",600,300,2500],black:["sawtooth",60,30,300],susanoo:["sawtooth",55,220,500]}[el]||["triangle",300,120,1200];
+  const t=a.currentTime,d=2,g=a.createGain();g.gain.setValueAtTime(.001,t);g.gain.exponentialRampToValueAtTime(+$("vol").value*.4+.001,t+.15);g.gain.exponentialRampToValueAtTime(.001,t+d);g.connect(a.destination);
+  const o=a.createOscillator();o.type=type;o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+d);
+  const b=a.createBuffer(1,a.sampleRate*d,a.sampleRate),x=b.getChannelData(0);for(let i=0;i<x.length;i++)x[i]=(Math.random()*2-1)*(el=="lightning"&&Math.random()<.7?0:1);
+  const s=a.createBufferSource(),lp=a.createBiquadFilter();s.buffer=b;lp.frequency.value=noise;s.connect(lp).connect(g);o.connect(g);o.start(t);s.start(t);o.stop(t+d)}};
+/* ---------- camera ---------- */
+const video=document.createElement("video");video.muted=true;video.playsInline=true;
+let facing="user",running=false,tracker=null,busy=false;
+const Camera={stop(){video.srcObject?.getTracks().forEach(t=>t.stop());video.srcObject=null},
+ async start(){this.stop();if(!navigator.mediaDevices?.getUserMedia)throw new Error("This page can't use the camera. Open it over https in Chrome.");
+  const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+  video.srcObject=s;await video.play();s.getVideoTracks()[0].onended=()=>{running=false;say("Camera interrupted. Tap Start camera.")}}};
+/* ---------- tracking ---------- */
+async function loadTracker(){
+ const base="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+ const v=await import(base+"/vision_bundle.mjs"),files=await v.FilesetResolver.forVisionTasks(base+"/wasm");
+ const make=delegate=>v.HandLandmarker.createFromOptions(files,{baseOptions:{delegate,modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"},runningMode:"VIDEO",numHands:2,minHandDetectionConfidence:.5,minTrackingConfidence:.5});
+ try{return await make("GPU")}catch{return await make("CPU")}}
+let hands=[];
+function smooth(r){hands=r.landmarks.map((lm,i)=>{
+ const side=r.handednesses[i][0].categoryName=="Left"?"Right":"Left",score=r.handednesses[i][0].score;
+ const old=hands.find(h=>Math.hypot(h.p[0].x-lm[0].x,h.p[0].y-lm[0].y)<.25);
+ const p=lm.map((q,j)=>{if(!old)return q;const o=old.p[j],k=Math.min(1,.35+Math.hypot(q.x-o.x,q.y-o.y)*14);return{x:o.x+(q.x-o.x)*k,y:o.y+(q.y-o.y)*k,z:o.z+(q.z-o.z)*k}});
+ return{p,side,score}})}
+/* ---------- recognition: nearest trained sample ---------- */
+function features(hs,asp){const s=[...hs].sort((a,b)=>a.p[0].x-b.p[0].x),f=[];
+ const size=h=>Math.hypot((h.p[9].x-h.p[0].x)*asp,h.p[9].y-h.p[0].y)||.1;
+ for(const h of s){const w=h.p[0],k=size(h);for(const q of h.p.slice(1))f.push((q.x-w.x)*asp/k,(q.y-w.y)/k,(q.z-w.z)*asp/k*.4)}
+ if(s.length==2){const k=size(s[0]),dx=(s[1].p[0].x-s[0].p[0].x)*asp/k,dy=(s[1].p[0].y-s[0].p[0].y)/k;for(let i=0;i<10;i++)f.push(dx,dy)}
+ return f}
+function classify(f){let best=null,d1=9,d2=9;
+ for(const[name,list]of Object.entries(samples)){let d=9;for(const s of list){if(s.length!=f.length)continue;let t=0;for(let i=0;i<f.length;i++)t+=(s[i]-f[i])**2;d=Math.min(d,Math.sqrt(t/f.length))}
+  if(d<d1){d2=d1;d1=d;best=name}else if(d<d2)d2=d}
+ const conf=Math.max(0,1-d1/.6);return{sign:d1<.3&&d2-d1>.03?best:null,conf}}
+/* ---------- sequence ---------- */
+let seq=[],cand=null,since=0,lastAdd=0,held=null,pending=null,away=0;
+function reset(){seq=[];held=cand=pending=null;showSeq()}
+const showSeq=()=>$("seq").textContent=seq.join(" › ");
+function step(sign,now){
+ if(sign!=cand){cand=sign;since=now}
+ if(!sign){away||=now;if(now-away>250)held=null}else away=0;
+ if(sign&&sign!=held&&now-since>500&&mode!="Free"&&mode!="Train"){held=sign;seq.push(sign);lastAdd=now;navigator.vibrate?.(30);showSeq();
+  if(mode=="Jutsu"){pending=null;for(let i=0;i<seq.length&&!pending;i++){const tail=seq.slice(i).join();pending=allJutsu().find(j=>j.seq.join()==tail)}}}
+ if(pending){const t=pending.seq.join()+",",longer=allJutsu().some(j=>(j.seq.join()+",").startsWith(t)&&j.seq.length>pending.seq.length);
+  if(!longer||now-lastAdd>2000){activate(pending);reset()}}
+ else if(seq.length&&now-lastAdd>7000&&mode=="Jutsu"){say("No matching jutsu. Try again.");reset()}}
+/* ---------- effects ---------- */
+const cv=$("c"),g=cv.getContext("2d");
+let fx=null,parts=[],anchor={x:320,y:240,r:80};
+const COL={fire:["#ff3b00","#ff9d00","#ffe27a"],water:["#1466ff","#46c4ff","#d8f4ff"],lightning:["#2a7bff","#9fe8ff","#fff"],rasengan:["#1b6cff","#46c4ff","#fff"],wind:["#aaffd5","#fff"],earth:["#8a5a2b","#c99a5b"],wood:["#5b3a1a","#3e9b45"],black:["#000","#000","#3b0008"],susanoo:["#7b2cff","#c08bff"],crow:["#000","#14101c"],space:["#c4122f","#4b1d73"],clone:["#fff","#c9cbd6"]};
+function activate(j){fx={...j,t0:performance.now()};$("banner").textContent=j.name;Sound.play(j.el);say("");
+ if(!found.includes(j.name)){found.push(j.name);Store.set("found",found)}}
+function bolt(x,y,X,Y){g.beginPath();g.moveTo(x,y);for(let i=1;i<=7;i++)g.lineTo(x+(X-x)*i/7+(Math.random()-.5)*30,y+(Y-y)*i/7+(Math.random()-.5)*30);g.stroke()}
+function draw(now,W,H,pts){
+ if(pts.length){const c=pts.map(p=>p[9]),x=c.reduce((a,p)=>a+p.x,0)/c.length,y=c.reduce((a,p)=>a+p.y,0)/c.length;anchor={x,y,r:Math.max(40,Math.hypot(pts[0][9].x-pts[0][0].x,pts[0][9].y-pts[0][0].y))}}
+ if(!fx)return;const age=now-fx.t0,q=age/fx.dur,el=fx.el,{x,y,r}=anchor,col=COL[el],pick=()=>col[Math.random()*col.length|0];
+ if(q>=1){fx=null;parts=[];$("banner").textContent="";return}
+ const num={low:4,med:9,high:18}[$("gfx").value],solid=["black","crow","wood","earth","clone"].includes(el);
+ g.save();g.globalCompositeOperation=solid?"source-over":"lighter";
+ const src=pts.length?pts.flatMap(p=>[p[0],p[4],p[8],p[12],p[20]]):[anchor];
+ for(let i=0;i<num;i++){const s=src[Math.random()*src.length|0];parts.push({x:s.x,y:s.y,vx:(Math.random()-.5)*(el=="clone"?9:4),vy:el=="water"?Math.random()*4-3:-Math.random()*4,l:1,s:4+Math.random()*(el=="clone"?30:12),c:pick()})}
+ for(const p of parts){p.x+=p.vx;p.y+=p.vy;p.l-=.035;if(el=="water")p.vy+=.15;g.globalAlpha=Math.max(0,p.l)*.8;g.fillStyle=p.c;
+  if(el=="crow"){const f=Math.sin(now/60+p.s)*p.s;g.beginPath();g.moveTo(p.x-p.s*2,p.y-f);g.lineTo(p.x,p.y+4);g.lineTo(p.x+p.s*2,p.y-f);g.lineTo(p.x,p.y-3);g.fill()}
+  else{g.beginPath();g.arc(p.x,p.y,p.s*p.l+.1,0,7);g.fill()}}
+ parts=parts.filter(p=>p.l>0);g.globalAlpha=1;const grow=Math.min(1,age/1200);
+ const orb=(X,Y,R)=>{const a=g.createRadialGradient(X,Y,0,X,Y,R);a.addColorStop(0,"#fff");a.addColorStop(.4,col[1]);a.addColorStop(1,"transparent");g.fillStyle=a;g.beginPath();g.arc(X,Y,R,0,7);g.fill()};
+ if(el=="fire"){const fly=Math.max(0,q-.45)/.55;orb(x,y-fly*H*.25,r*grow*(1+fly*4))}
+ if(el=="rasengan"){orb(x,y,r*grow*1.2);g.strokeStyle="#dff6ff";g.lineWidth=2;for(let i=0;i<8;i++){g.beginPath();g.ellipse(x,y,r*grow,r*grow*(.2+i%4*.2),now/150+i,0,4.5);g.stroke()}}
+ if(el=="lightning"){orb(x,y,r*grow*.8);g.strokeStyle=pick();g.lineWidth=2.5;g.shadowColor="#46c4ff";g.shadowBlur=12;for(const s of src)bolt(x,y,s.x,s.y);for(let i=0;i<5;i++)bolt(x,y,x+(Math.random()-.5)*r*5,y+(Math.random()-.5)*r*5)}
+ if(el=="water"||el=="wind"){g.strokeStyle=col[1];g.lineWidth=el=="water"?16:3;g.lineCap="round";g.beginPath();for(let i=0;i<60;i++){const a=now/200-i*.18,R=r*.5+i*r/22;g.lineTo(x+Math.cos(a)*R,y+Math.sin(a)*R*.55-i*(el=="water"?3:0))}g.stroke()}
+ if(el=="susanoo"){g.globalAlpha=grow*.55;g.strokeStyle=col[1];g.shadowColor=col[0];g.shadowBlur=20;g.lineWidth=10;g.lineCap="round";
+  for(let i=0;i<6;i++){g.beginPath();g.ellipse(W/2,H*.45+i*H*.09,W*(.46-i*.025),H*.07,0,.15,3);g.stroke()}
+  for(let i=0;i<5;i++){let X=W*.68+i*W*.065,Y=H*.55;for(let k=0;k<3;k++){const NX=X+(i-2)*9,NY=Y-H*.09;g.beginPath();g.moveTo(X,Y);g.lineTo(NX,NY+8);g.stroke();X=NX;Y=NY}}}
+ if(el=="space"||el=="wood"){g.strokeStyle=col[0];g.lineWidth=el=="wood"?14:5;for(let i=0;i<5;i++){g.beginPath();if(el=="wood"){g.moveTo(W*i/4,H);g.quadraticCurveTo(x+Math.sin(now/300+i)*90,H*.8,x+(i-2)*40,H-(H-y)*grow)}else g.arc(x,y,(i*30+age/8)%160,now/200+i,now/200+i+4);g.stroke()}}
+ if(age<250){g.globalAlpha=(1-age/250)*.6;g.fillStyle=col[1]||"#400";g.fillRect(0,0,W,H)}
+ g.restore()}
+/* ---------- main loop ---------- */
+let lastT=-1,lastDet=0,recording=null;
+function loop(){requestAnimationFrame(loop);if(!running||document.hidden||video.readyState<2)return;
+ const now=performance.now(),W=video.videoWidth,H=video.videoHeight,mir=facing=="user";
+ if(cv.width!=W){cv.width=W;cv.height=H}
+ if(video.currentTime!=lastT&&now-lastDet>={low:80,med:45,high:0}[$("gfx").value]){lastT=video.currentTime;lastDet=now;
+  try{smooth(tracker.detectForVideo(video,now))}catch(e){say("Tracking error: "+e.message)}
+  const f=hands.length?features(hands,W/H):null,res=f?classify(f):{sign:null,conf:0};
+  if(recording&&f&&now>recording.at){(samples[recording.sign]??=[]).push(f);if(--recording.left==0){Store.set("samples",samples);say(recording.sign+" saved.");recording=null;panel()}}
+  else if(recording)say(now<recording.at?"Get ready: "+Math.ceil((recording.at-now)/1000):"Show your hands to the camera.");
+  if(!recording)step(res.sign,now);
+  const L=hands.some(h=>h.side=="Left"),R=hands.some(h=>h.side=="Right");
+  $("hud").textContent=`Left ${L?"✓":"–"}  Right ${R?"✓":"–"}  Tracking ${hands.length?Math.round(Math.min(...hands.map(h=>h.score))*100)+"%":"no hands"}  Sign: ${res.sign||(hands.length?"unclear":"none")} (${Math.round(res.conf*100)}%)  Effect: ${fx?fx.el:"none"}`}
+ g.save();if(mir){g.translate(W,0);g.scale(-1,1)}g.drawImage(video,0,0);g.restore();
+ const pts=hands.map(h=>h.p.map(p=>({x:(mir?1-p.x:p.x)*W,y:p.y*H})));
+ g.strokeStyle="#46c4ff";g.fillStyle="#ff4d62";g.lineWidth=2;
+ for(const p of pts){for(const c of[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]){g.beginPath();c.forEach(i=>g.lineTo(p[i].x,p[i].y));g.stroke()}for(const q of p){g.beginPath();g.arc(q.x,q.y,3.5,0,7);g.fill()}}
+ draw(now,W,H,pts)}
+/* ---------- interface ---------- */
+let mode="Train";
+const el=(tag,text,fn)=>{const e=document.createElement(tag);e.textContent=text;if(fn)e.onclick=fn;return e};
+function panel(){const P=$("panel");P.textContent="";[...$("tabs").children].forEach(b=>b.className=b.textContent==mode?"on":"");
+ if(mode=="Train"){P.append(el("p","Form a seal, tap its name and hold still. Record each sign 2–3 times at slightly different angles."));
+  SIGNS.forEach(s=>P.append(el("button",`${s} (${(samples[s]||[]).length})`,()=>{if(!running)return say("Start the camera first.");recording={sign:s,left:15,at:performance.now()+3000}})));
+  P.append(el("br",""),el("button","Erase all training",()=>{samples={};Store.set("samples",samples);panel()}))}
+ if(mode=="Jutsu"){P.append(el("p","Hold each sign for half a second. Find sequences in Collection."))}
+ if(mode=="Free"){Object.keys(COL).forEach(k=>P.append(el("button",k,()=>{Sound.init();activate({name:k+" release",el:k,dur:5000,seq:[]})})))}
+ if(mode=="Custom"){const name=el("input","");name.type="text";name.placeholder="Jutsu name";const sel=el("select","");Object.keys(COL).forEach(k=>sel.append(el("option",k)));
+  P.append(el("p","Perform your signs, type a name, pick an effect, then save."),name,sel,el("button","Save jutsu",()=>{
+   if(!name.value.trim()||!seq.length)return say("Add a name and at least one sign.");
+   custom=custom.filter(j=>j.name!=name.value.trim());custom.unshift({name:name.value.trim(),el:sel.value,seq:[...seq],dur:4500});Store.set("custom",custom);reset();say("Saved.")}))}
+ if(mode=="Collection"){const L=el("div","");L.id="list";P.append(el("p",`${found.length} discovered of ${allJutsu().length}`),L);
+  allJutsu().forEach(j=>L.append(el("div",`${found.includes(j.name)?"★":"☆"} ${j.name} (${j.el}): ${j.seq.join(" › ")}`)))}}
+["Train","Jutsu","Free","Custom","Collection"].forEach(m=>$("tabs").append(el("button",m,()=>{mode=m;recording=null;reset();panel()})));
+async function start(){if(busy)return;busy=true;Sound.init();
+ try{say("Starting camera…");await Camera.start();
+  if(!tracker){say("Loading hand model…");try{tracker=await loadTracker()}catch(e){throw new Error("Hand model didn't load. Check your connection and retry. "+e.message)}}
+  running=true;say("")}
+ catch(e){running=false;Camera.stop();say({NotAllowedError:"Camera permission denied. Allow it in the browser's site settings.",NotFoundError:"No camera found.",NotReadableError:"Another app is using the camera. Close it and retry."}[e.name]||e.message)}
+ busy=false}
+$("start").onclick=start;
+$("flip").onclick=()=>{facing=facing=="user"?"environment":"user";hands=[];if(running)start()};
+$("clear").onclick=reset;
+$("mute").onclick=e=>{Sound.mute=!Sound.mute;Sound.ctx?.[Sound.mute?"suspend":"resume"]();e.target.textContent=Sound.mute?"Unmute":"Mute"};
+let resume=false;
+document.onvisibilitychange=()=>{if(document.hidden){resume=running;running=false;Camera.stop();hands=[]}else if(resume)start()};
+panel();loop();
+</script></body></html>
